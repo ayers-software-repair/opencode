@@ -1,47 +1,60 @@
-# Builds the Howland-branded opencode sidecar binaries the openwork fork's desktop release
-# consumes, and publishes them as release v1.19.3-howland ON THIS FORK. The openwork fork's
-# release.yml points OPENCODE_GITHUB_REPO here and constants.json pins opencodeVersion
-# v1.19.3-howland, so prepare-sidecar.mjs fetches these six assets by their upstream names.
-#
-# ORDER MATTERS: this release must exist BEFORE any Howland desktop build runs — the sidecar
-# fetch hard-fails (exit 1) on a missing asset and one dead leg blocks the whole desktop
-# release. Dispatch-only, never on push: the fork's other workflows stay disabled and this
-# one runs only when the owner cuts or refreshes the sidecar.
-#
-# Everything cross-compiles from one Linux runner via Bun.build (upstream uses mac/windows
-# runners only for signing, which Howland defers until its certs exist). NOTE: openwork's
-# electron-builder does NOT re-sign these at desktop-package time (sidecars ship via
-# extraResources with no mac.binaries list; the only mac signature is prepare-sidecar's
-# ad-hoc one) — before notarization is ever enabled, openwork must add the sidecar paths to
-# mac.binaries or notarization will reject the bundle.
-#
-# The ref is HARDCODED to the branded branch on purpose: a free-form ref input with the
-# version pinned below would publish whatever was checked out — dev, hundreds of commits
-# newer — under the v1.19.3-howland tag, --clobber overwriting the good assets. The
-# version assertion after the build is the second lock on the same door.
-
+# Keep this entry identical on howland-sidecar and dev (the dispatch branch).
+# Howland now compiles both forks from source. Only the explicitly selected
+# historical route below may replace standalone sidecar release assets.
 name: Howland Sidecar
 
 on:
   workflow_dispatch:
     inputs:
+      build_mode:
+        description: "Check the combined desktop or republish the historical standalone sidecar"
+        type: choice
+        options: [desktop-check, legacy]
+        default: desktop-check
       chain:
-        description: 'On success, start the openwork desktop build automatically'
+        description: "After legacy publication, request an OpenWork Linux check"
         type: boolean
-        default: true
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
-# Two dispatches must not interleave `gh release upload --clobber` asset sets.
 concurrency:
   group: howland-sidecar
   cancel-in-progress: false
 
 jobs:
+  combined-desktop:
+    if: github.repository == 'ayers-software-repair/opencode' && inputs.build_mode == 'desktop-check'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: howland-sidecar
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the pinned source before requesting combined verification
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_PAT }}
+        run: |
+          set -euo pipefail
+          target=ayers-software-repair/howland
+          source=$(gh api "repos/$target/commits/main" --jq .sha)
+          [[ "$source" =~ ^[0-9a-f]{40}$ ]]
+          pins=$(gh api "repos/$target/contents/scripts/agent/pins.json?ref=$source" --jq .content | base64 --decode)
+          expected=$(jq -er '.opencode' <<< "$pins")
+          [[ "$expected" =~ ^[0-9a-f]{40}$ ]]
+          git diff --exit-code --stat "$expected" HEAD -- . ':(exclude).github/workflows/**'
+          gh workflow run server-release.yml --repo "$target" --ref main \
+            -f build_mode=desktop-check -f desktop_sha="$source" -f publish=false
+          echo "Requested Linux verification for Howland $source with OpenCode $expected." >> "$GITHUB_STEP_SUMMARY"
+
   build:
     # Repo guard: the fork rebases onto upstream; a copy of this file anywhere else must be inert.
-    if: github.repository == 'ayers-software-repair/opencode'
+    if: github.repository == 'ayers-software-repair/opencode' && inputs.build_mode == 'legacy'
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     # Upstream builds on a 4-vCPU runner and this job doubles the work (12 targets built,
     # 6 shipped — the zero-drift tradeoff). Never measured; tighten from observed runtime.
@@ -165,19 +178,9 @@ jobs:
             echo "$SIDECAR_SOURCE_COMMIT. Its preflight fails if either disagrees with this release."
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # THE CHAIN, ENFORCED BY THE MACHINE. The order sidecar -> desktop -> server is real: openwork's
-  # constants.json pins this sidecar, and prepare-sidecar.mjs exits 1 on a missing asset, so a
-  # desktop build started first dies six times over. That order used to live in a document the
-  # owner did not know existed. A written step is not a step that happens.
-  #
-  # Only on SUCCESS: `needs` plus an explicit result check, because `always()` would let a red
-  # sidecar start a desktop build against binaries that were never published.
-  #
-  # `chain` defaults TRUE and is opt-OUT, so running one link alone while iterating is a
-  # deliberate choice rather than the default outcome.
   chain-desktop:
     needs: [build]
-    if: ${{ needs.build.result == 'success' && (github.event_name != 'workflow_dispatch' || inputs.chain) }}
+    if: ${{ inputs.build_mode == 'legacy' && needs.build.result == 'success' && inputs.chain }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -196,7 +199,7 @@ jobs:
           fi
           gh workflow run release.yml \
             --repo ayers-software-repair/openwork --ref howland \
-            -f tag=howland-v1.0.0
+            -f tag=howland-v1.0.0 -f build_mode=desktop-check -f publish=false
           {
             echo
             echo "Started the openwork desktop build (release.yml on howland-v1.0.0)."
